@@ -3,22 +3,30 @@ import chisel3.util._
 
 // The Control Signal Bundle passed to the ALU
 class AluControl extends Bundle {
-  val aluOp = UInt(4.W) // property that can be anything from the AluOp object
+  val aluOp = UInt(8.W) // property that can be anything from the AluOp object
 }
 
 object AluOp {
-  val ADD = 0.U(4.W)
-  val SUB = 1.U(4.W)
-  val SHIFT_LEFT_LOGICAL = 2.U(4.W)
-  val SET_IF_LESS_THAN_SIGNED = 3.U(4.W)
-  val SET_IF_LESS_THAN_UNSIGNED = 4.U(4.W)
-  val XOR = 5.U(4.W)
-  val SHIFT_RIGHT_LOGICAL = 6.U(4.W)
-  val SHIFT_RIGHT_ARITHMETIC = 7.U(4.W)
-  val OR = 8.U(4.W)
-  val AND = 9.U(4.W)
+  val ADD = 0.U(8.W)
+  val SUB = 1.U(8.W)
+  val SLL = 2.U(8.W)
+  val SILTS = 3.U(8.W)
+  val SILTU = 4.U(8.W)
+  val XOR = 5.U(8.W)
+  val SRL = 6.U(8.W)
+  val SRA = 7.U(8.W)
+  val OR = 8.U(8.W)
+  val AND = 9.U(8.W)
 
-  val JAL = 10.U(4.W)
+  val JAL = 10.U(8.W)
+  val JALR = 17.U(8.W)
+
+  val BEQ = 11.U(8.W)
+  val BNE = 12.U(8.W)
+  val BLT = 13.U(8.W)
+  val BGE = 14.U(8.W)
+  val BLTU = 15.U(8.W)
+  val BGEU = 16.U(8.W)
 }
 
 class Alu extends Module {
@@ -30,6 +38,7 @@ class Alu extends Module {
 
     val pc_current = Input(UInt(32.W))
     val write_pc_address = Output(UInt(32.W))
+    val write_register = Output(Bool())
 
     val ctrl    = Input(new AluControl()) // Control signals received
     val result  = Output(UInt(32.W))
@@ -40,26 +49,31 @@ class Alu extends Module {
 
   io.write_pc_address := 0.U
 
-  val signed_in_a = io.in_a.asSInt  // Everything inside the ALU is treated as signed
+  io.write_register := false.B
+
+  val signed_in_a = io.in_a.asSInt  // Everything inside the ALU computations is treated as signed 
   val signed_in_b = io.in_b.asSInt
 
   // Decode control signal to select operation
   switch(io.ctrl.aluOp) {
+
+      // Computations
       is(AluOp.ADD)                       { io.result := (signed_in_a + signed_in_b).asUInt } // We casted back into Unsigned Int because UInt in Chisel is just bitvectors representing physical wires, the register file and MainCore also except input as UInt, Signed Integer is just used for arithmetic to generate adders using two's complement
 
       is(AluOp.SUB)                       { io.result := (signed_in_a - signed_in_b).asUInt }
-      is(AluOp.SHIFT_LEFT_LOGICAL)        { io.result := (signed_in_a << signed_in_b(4, 0)).asUInt }
-      is(AluOp.SET_IF_LESS_THAN_SIGNED)   { io.result := Mux(signed_in_a < signed_in_b, 1.U, 0.U) }
-      is(AluOp.SET_IF_LESS_THAN_UNSIGNED) { io.result := Mux(io.in_a < io.in_b, 1.U, 0.U) }
+      is(AluOp.SLL)        { io.result := (signed_in_a << signed_in_b(4, 0)).asUInt }
+      is(AluOp.SILTS)   { io.result := Mux(signed_in_a < signed_in_b, 1.U, 0.U) }
+      is(AluOp.SILTU) { io.result := Mux(io.in_a < io.in_b, 1.U, 0.U) }
       is(AluOp.XOR)                       { io.result := (signed_in_a ^ signed_in_b).asUInt }
-      is(AluOp.SHIFT_RIGHT_LOGICAL)       { io.result := (io.in_a >> io.in_b(4, 0)) } // requires unsigned integers, fills the other bits with zero
-      is(AluOp.SHIFT_RIGHT_ARITHMETIC)    { io.result := (signed_in_a >> io.in_b(4, 0)).asUInt } // requires first input to be signed
+      is(AluOp.SRL)       { io.result := (io.in_a >> io.in_b(4, 0)) } // requires unsigned integers, fills the other bits with zero
+      is(AluOp.SRA)    { io.result := (signed_in_a >> io.in_b(4, 0)).asUInt } // requires first input to be signed
       is(AluOp.OR)                        { io.result := (signed_in_a | signed_in_b).asUInt }
       is(AluOp.AND)                       { io.result := (signed_in_a & signed_in_b).asUInt }
 
 
       // JAL can only jump +-1MiB range, as the instruction only allows 20-bit address
       is(AluOp.JAL) {
+        io.write_register := true.B
         // this will store the very next instruction address(from the jump instruction) to the destination register
         io.result := io.pc_current + 4.U(32.W)
 
@@ -81,6 +95,133 @@ class Alu extends Module {
         val jumpTarget = io.pc_current + offset32
 
         io.write_pc_address := jumpTarget
+      }
+
+      // JALR instruction, for function return addresses
+      is(AluOp.JALR) {
+        io.write_register := true.B
+
+        io.result := io.pc_current + 4.U(32.W)
+
+        val imm12 = io.raw_instruction_bits(31, 20) // extract the immediate
+
+        val ext_imm32 = Cat(Fill(20, io.raw_instruction_bits(31)), imm12) 
+
+        val raw_offset = io.in_a + ext_imm32 // add the offset to the register value
+
+        val target_address = Cat(raw_offset(31, 1), 0.U(1.W))
+
+        io.write_pc_address := target_address
+      }
+
+
+      // Branch instruction implementations, for now the logic is left reduantant(immediate is extracted in each branch related control signal) and will be fixed
+
+      is(AluOp.BEQ) {
+        when(io.in_a === io.in_b){
+
+          val bImm13 = Cat(
+          io.raw_instruction_bits(31), // imm[12] (sign bit)
+          io.raw_instruction_bits(7), // imm[11]
+          io.raw_instruction_bits(30, 25), // imm[10:5]
+          io.raw_instruction_bits(11, 8), // imm[4:1]
+          0.U(1.W) // imm[0] = 0
+          )
+                  
+          val bOffset32 = Cat(Fill(19, io.raw_instruction_bits(31)), bImm13)
+          val branchTarget = io.pc_current + bOffset32
+          io.write_pc_address := branchTarget
+        }
+      }
+
+      is(AluOp.BNE) {
+        when(io.in_a =/= io.in_b){
+          
+          val bImm13 = Cat(
+            io.raw_instruction_bits(31), 
+            io.raw_instruction_bits(7),        
+            io.raw_instruction_bits(30, 25),  
+            io.raw_instruction_bits(11, 8),    
+            0.U(1.W)        
+          )
+
+          val bOffset32  = Cat(Fill(19, io.raw_instruction_bits(31)), bImm13)
+          val branchTarget = io.pc_current + bOffset32
+
+          io.write_pc_address := branchTarget
+        }
+      }
+
+      is(AluOp.BLT) {
+        when(signed_in_a < signed_in_b){
+          
+          val bImm13 = Cat(
+            io.raw_instruction_bits(31),       
+            io.raw_instruction_bits(7),        
+            io.raw_instruction_bits(30, 25), 
+            io.raw_instruction_bits(11, 8),   
+            0.U(1.W)       
+          )
+
+          val bOffset32  = Cat(Fill(19, io.raw_instruction_bits(31)), bImm13)
+          val branchTarget = io.pc_current + bOffset32
+
+          io.write_pc_address := branchTarget
+        }
+      }
+
+      is(AluOp.BGE) {
+        when(signed_in_a >= signed_in_b){
+          
+          val bImm13 = Cat(
+            io.raw_instruction_bits(31),       
+            io.raw_instruction_bits(7),        
+            io.raw_instruction_bits(30, 25),  
+            io.raw_instruction_bits(11, 8),    
+            0.U(1.W)       
+          )
+
+          val bOffset32  = Cat(Fill(19, io.raw_instruction_bits(31)), bImm13)
+          val branchTarget = io.pc_current + bOffset32
+
+          io.write_pc_address := branchTarget
+        }
+      }
+
+      is(AluOp.BLTU) {
+        when(io.in_a < io.in_b){
+          
+          val bImm13 = Cat(
+            io.raw_instruction_bits(31),      
+            io.raw_instruction_bits(7),        
+            io.raw_instruction_bits(30, 25),  
+            io.raw_instruction_bits(11, 8),   
+            0.U(1.W)        
+          )
+
+          val bOffset32  = Cat(Fill(19, io.raw_instruction_bits(31)), bImm13)
+          val branchTarget = io.pc_current + bOffset32
+
+          io.write_pc_address := branchTarget
+        }
+      }
+
+      is(AluOp.BGEU) {
+        when(io.in_a >= io.in_b){
+          
+          val bImm13 = Cat(
+            io.raw_instruction_bits(31),       
+            io.raw_instruction_bits(7),        
+            io.raw_instruction_bits(30, 25),   
+            io.raw_instruction_bits(11, 8),    
+            0.U(1.W)      
+          )
+
+          val bOffset32  = Cat(Fill(19, io.raw_instruction_bits(31)), bImm13)
+          val branchTarget = io.pc_current + bOffset32
+
+          io.write_pc_address := branchTarget
+        }
       }
   }
 }
